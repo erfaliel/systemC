@@ -88,3 +88,136 @@ Change UID réel et/ou effectif (utiliser -1 pour garder l'actuel). Plus flexibl
 
 setresuid(ruid, euid, suid)
 Linux-spécifique, le plus précis : définit explicitement réel, effectif et sauvé (signature setresuid(uid_t ruid, uid_t euid, uid_t suid)). Privilégié si euid=0, sinon chaque paramètre doit matcher un UID actuel. Idéal pour un contrôle fin post-setuid.
+
+=> définis dans unistd.h
+```zsh
+ sudo chown root:wheel setuid
+ sudo chmod u+s setuid
+ ls -ln setuid
+ -rwsr-xr-x@ 1 0  0  33896 Dec 13 16:10 setuid
+ ./setuid
+  UID-R = 501, UID-E = 0
+  setuid (501) = 0
+  UID-R = 501, UID-E = 501
+```
+```plaintext
+1. UID-R = 501, UID-E = 0     # setuid actif (propriétaire root)
+2. setuid(501) = 0 → UID-R=501, UID-E=501  # Drop réussi (privilégié)
+3. setuid(0) = -1 → RIEN NE CHANGE        # ÉCHEC : non privilégié !
+```
+Pourquoi le 3ème échoue
+Après le premier setuid(501), le processus devient non privilégié (euid=501). La règle : un non-root ne peut appeler setuid(id) que si id = UID réel OU sauvé actuel. Ici 0 n'est ni l'un ni l'autre → échec.
+
+**Solution1: utiliser setreuid()**
+> la commande ne fonctionnent plus comme dans le livre en 2000
+```zsh
+gcc -g -O0 -Wall -Wextra -std=c99 setreuid.c -o setreuid
+
+sudo chown root:wheel setreuid
+
+sudo chmod u+s setreuid
+
+ls -ln setreuid*
+-rwsr-xr-x@ 1 0    0   33896 Dec 13 17:16 setreuid
+-rw-r--r--@ 1 501  20    731 Dec 13 16:43 setreuid copy.c
+-rw-r--r--@ 1 501  20    774 Dec 13 17:15 setreuid.c
+
+setreuid.dSYM:
+total 0
+drwxr-xr-x@ 4 501  20  128 Dec 13 16:44 Contents
+./setreuid
+ UID-R = 501, UID-E = 0
+ setreuid (0, 0) = 0
+ UID-R = 0, UID-E = 0
+ setreuid (501, 0) = 0
+ UID-R = 501, UID-E = 0
+ setreuid (0, 501) = 0
+ UID-R = 0, UID-E = 501
+ ```
+ 
+ **Solution 2: utiliser setresuid()**
+ y a t'il une différence d'utilisation avec setresuid ? en particulier sur macos ?
+ Excellente question — et oui, il y a une différence notable entre setreuid() et setresuid(), surtout sur macOS, où les deux ne sont pas équivalentes ni disponibles dans toutes les configurations.
+ 
+ 🧩 1. Différence conceptuelle
+ Fonction	Paramètres	Disponibilité POSIX	Particularités
+ setreuid(ruid, euid)	Change uniquement UID réel et effectif.	POSIX (ancienne)	Implémentation traditionnelle. Ne permet pas de manipuler l’UID “sauvegardé”.
+ setresuid(ruid, euid, suid)	Change UID réel, effectif et sauvegardé.	Non POSIX (Linux, BSD)	Plus fine et plus sûre : contrôle complet des UID.
+ Le UID sauvegardé (suid) permet à un programme setuid de désactiver temporairement ses privilèges root, puis de les récupérer sans relancer le binaire.
+ 
+ ⚙️ 2. Différences pratiques
+ Sur Linux, tu peux utiliser setresuid() sans problème. C’est la version moderne et préférable.
+ 
+ Sur macOS, c’est plus compliqué :
+ 
+ setresuid() n’existe pas dans la libc Darwin standard.
+ 
+ À la place, on doit utiliser setreuid() ou seteuid() pour un effet similaire.
+ 
+ macOS gère aussi un saved UID, mais son accès est implicite via setreuid().
+ 
+ Autrement dit :
+ 
+ Sur macOS, setreuid() peut suffire à obtenir le comportement de setresuid() dans la plupart des cas, mais tu n’as pas un contrôle explicite sur le saved UID.
+ 
+ 🔒 Exemple illustratif
+ Sur Linux :
+ c
+ setresuid(getuid(), getuid(), getuid());  // Drop complet de privilèges
+ Portabilité macOS :
+ c
+ setreuid(getuid(), getuid());  // Même intention, comportement similaire
+ Mais la différence, c’est que sur macOS, tu ne peux pas restaurer un euid root précédent si tu l’as perdu — tandis que sur Linux, avec setresuid(), tu peux le faire si tu l’as sauvegardé.
+ 
+ ✅ Résumé
+
+ | Aspect                         | setreuid()       | setresuid()                  |
+ | ------------------------------ | ---------------- | ---------------------------- |
+ | Support macOS                  | ✔️ Oui           | ❌ Non                        |
+ | Support Linux                  | ✔️ Oui           | ✔️ Oui                       |
+ | UID sauvegardé manipulable     | Implicitement    | Explicite                    |
+ | Meilleure portabilité          | 🟡 (vieux POSIX) | 🔴 (non portable, Linux/BSD) |
+ | Meilleure sécurité/granularité | 🔴 Non           | 🟢 Oui                       |
+ exemple:
+ portable_setresuid.c
+**Solution portable**
+```zsh
+gcc -g -O0 -Wall -Wextra -std=c99 portable_setresuid.c -o portable_setresuid
+portable_setresuid.c:11:52: warning: unused parameter 'suid' [-Wunused-parameter]
+   11 | int portable_setuids(uid_t ruid, uid_t euid, uid_t suid)
+      |                                                    ^
+1 warning generated.
+sudo chown root:wheel portable_setresuid
+Password:
+sudo chmod u+s portable_setresuid
+ls -ln portable_setresuid
+-rwsr-xr-x@ 1 0  0  34032 Dec 13 17:27 portable_setresuid
+./portable_setresuid
+Avant : ruid=501, euid=0
+Après drop : ruid=501, euid=501
+``` 
+> ⚠️ Gros avantage du setresuid de Linux: 
+> 
+> Syntaxe setresuid()
+> c
+> int setresuid(uid_t ruid, uid_t euid, uid_t suid);
+> 
+> ruid = -1 : garde l'UID réel actuel
+>
+> euid = 501 : définit l'UID effectif à 501
+> 
+>suid = -1 : garde l'UID sauvé actuel (essentiel !)
+
+### Exemple concret (ton cas SUID)
+```c
+// Au départ : RUID=501, EUID=0, SUID=0
+setresuid(-1, 501, -1);  // → RUID=501, EUID=501, SUID=0 (drop safe)
+setresuid(-1, 0, -1);    // → RUID=501, EUID=0, SUID=0 (récupération !)
+```
+Sans -1 sur suid, tu perdais la trace de l'UID root sauvé.​
+
+### Comparaison avec setuid()
+| Appel                | Change      | UID sauvé préservé ?               |
+| -------------------- | ----------- | ---------------------------------- |
+| setuid(501)          | RUID + EUID | NON (perdu !) shtroumbiniouf.free​ |
+| setresuid(-1,501,-1) | EUID seul   | OUI (root récupérable)             |
